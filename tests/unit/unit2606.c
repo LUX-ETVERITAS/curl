@@ -26,6 +26,8 @@
 #include "urldata.h"
 #include "cfilters.h"
 #include "curl_trc.h"
+#include "ftp.h"
+#include "ftp-int.h"
 #include "select.h"
 
 /* Test the gating in Curl_conn_adjust_pollset(): each filter chain
@@ -166,6 +168,44 @@ unit_test_abort:
   curlx_free(conn);
 }
 
+#ifndef CURL_DISABLE_FTP
+static void t2606_ftp(struct Curl_easy *easy)
+{
+  struct cf_ftp_ctx ftp = { 0 };
+  struct Curl_cfchain control = { 0 };
+  struct Curl_cfilter top = { 0 };
+  struct Curl_cfilter data_cf = { 0 };
+  struct t2606_ctx data_ctx = { 0 };
+  struct easy_pollset ps;
+  CURLMstate saved_state = easy->mstate;
+
+  top.cft = &Curl_cft_ftp;
+  top.ctx = &ftp;
+  top.chain = &control;
+  control.sock = 42;
+  data_cf.cft = &t2606_cft;
+  data_cf.ctx = &data_ctx;
+  data_cf.connected = TRUE;
+  ftp.chain_data.cf = &data_cf;
+  ftp.chain_data.sock = 43;
+
+  Curl_pollset_init(&ps);
+  easy->mstate = MSTATE_DOING_MORE;
+  fail_unless(!Curl_pollset_add_in(easy, &ps, control.sock), "add CONTROL");
+  fail_unless(!top.cft->adjust_pollset(&top, easy, &ps), "wait for 150");
+  fail_unless(ps.n == 1 && Curl_pollset_want_recv(easy, &ps, control.sock),
+              "early DATA must not wake a transfer waiting for 150");
+
+  easy->mstate = MSTATE_PERFORMING;
+  fail_unless(!top.cft->adjust_pollset(&top, easy, &ps), "receive DATA");
+  fail_unless(ps.n == 1 &&
+              Curl_pollset_want_recv(easy, &ps, ftp.chain_data.sock),
+              "early 226 must not wake a transfer waiting for DATA");
+  easy->mstate = saved_state;
+  Curl_pollset_cleanup(&ps);
+}
+#endif
+
 static CURLcode test_unit2606(const char *arg)
 {
   CURL *easy;
@@ -191,6 +231,9 @@ static CURLcode test_unit2606(const char *arg)
   for(i = 0; i < CURL_ARRAYSIZE(TEST_CASES); ++i) {
     t2606_run(easy, &TEST_CASES[i]);
   }
+#ifndef CURL_DISABLE_FTP
+  t2606_ftp(easy);
+#endif
 
   UNITTEST_END(t2606_stop(easy))
 }

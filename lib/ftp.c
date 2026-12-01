@@ -4454,6 +4454,11 @@ static CURLcode cf_ftp_shutdown(struct Curl_cfilter *cf,
   return result;
 }
 
+static bool ftp_transferring(const struct Curl_easy *data)
+{
+  return data->mstate >= MSTATE_DID && data->mstate < MSTATE_DONE;
+}
+
 static CURLcode cf_ftp_adjust_pollset(struct Curl_cfilter *cf,
                                       struct Curl_easy *data,
                                       struct easy_pollset *ps)
@@ -4466,8 +4471,12 @@ static CURLcode cf_ftp_adjust_pollset(struct Curl_cfilter *cf,
     return CURLE_OK;
 
   if(ftpc->chain_data.cf) {
-    if(ftpc->chain_data.cf->connected) {
+    bool transferring = ftp_transferring(data);
+    if(transferring) {
+      /* Poll the DATA socket for transfer I/O. The final CONTROL reply
+         can arrive before the transfer has consumed all its data. */
       Curl_pollset_check(data, ps, cf->chain->sock, &want_recv, &want_send);
+      Curl_pollset_remove(ps, cf->chain->sock);
       if(ftpc->chain_data.sock != CURL_SOCKET_BAD) {
         if(want_send)
           result = Curl_pollset_add_out(data, ps, ftpc->chain_data.sock);
@@ -4478,7 +4487,7 @@ static CURLcode cf_ftp_adjust_pollset(struct Curl_cfilter *cf,
       }
     }
     result = Curl_cfchain_adjust_pollset(data, &ftpc->chain_data, ps);
-    if(result)
+    if(result || transferring)
       return result;
   }
 
@@ -4538,9 +4547,8 @@ static bool cf_ftp_data_pending(struct Curl_cfilter *cf,
 {
   struct cf_ftp_ctx *ftpc = cf->ctx;
 
-  if(ftpc->chain_data.cf &&
-     Curl_cfchain_data_pending(CURL_UNCONST(data), &ftpc->chain_data))
-    return TRUE;
+  if(ftpc->chain_data.cf && ftp_transferring(data))
+    return Curl_cfchain_data_pending(CURL_UNCONST(data), &ftpc->chain_data);
   return cf->next ?
     cf->next->cft->has_data_pending(cf->next, data) : FALSE;
 }
